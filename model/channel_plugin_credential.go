@@ -29,6 +29,23 @@ const (
 // update waited, which only a write outside UpdateChannelLocked can do.
 var ErrChannelKeyChanged = errors.New("channel key changed during the credential update")
 
+// PluginReadSnapshot loads the selected channel's keys and their statuses
+// together. The cache shares a mutable multi-key status map and can lag a
+// credential refresh on another node. Only the authorized binding may be used.
+func (candidate *Channel) PluginReadSnapshot(ctx context.Context) (*Channel, error) {
+	var channel Channel
+	if err := DB.WithContext(ctx).First(&channel, "id = ?", candidate.Id).Error; err != nil {
+		return nil, err
+	}
+	if channel.Type != constant.ChannelTypeTaskPlugin || channel.Status != common.ChannelStatusEnabled ||
+		channel.Setting == nil || candidate.Setting == nil || *channel.Setting != *candidate.Setting ||
+		channel.OtherSettings != candidate.OtherSettings || channel.GetBaseURL() != candidate.GetBaseURL() ||
+		channel.Group != candidate.Group || channel.Models != candidate.Models {
+		return nil, errors.New("plugin channel changed during read")
+	}
+	return &channel, nil
+}
+
 // SQLite serves one node, so process locks stand in for its row locks.
 var (
 	sqliteChannelKeyLocks sync.Map // channel id -> *sync.Mutex
@@ -54,7 +71,7 @@ func sqliteChannelKeyLock(channelID int) *sync.Mutex {
 // node's channel cache, and a new status to the channel's abilities.
 func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*Channel, error) {
 	var channel Channel
-	var keyChanged, statusChanged, written bool
+	var keyChanged, statusChanged, infoChanged, otherChanged, written bool
 	// changes runs update on channel and returns the columns it changed.
 	changes := func() (map[string]any, error) {
 		key, status, otherInfo := channel.Key, channel.Status, channel.OtherInfo
@@ -74,12 +91,12 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 			updates["status"], statusChanged = channel.Status, true
 		}
 		if channel.OtherInfo != otherInfo {
-			updates["other_info"] = channel.OtherInfo
+			updates["other_info"], otherChanged = channel.OtherInfo, true
 		}
 		if next, err := common.Marshal(channel.ChannelInfo); err != nil {
 			return nil, err
 		} else if string(next) != string(info) {
-			updates["channel_info"] = channel.ChannelInfo
+			updates["channel_info"], infoChanged = channel.ChannelInfo, true
 		}
 		return updates, nil
 	}
@@ -124,12 +141,29 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 	if written {
 		defer BumpSyncTopic(SyncTopicChannels)
 	}
-	if keyChanged {
+	if statusChanged || infoChanged || otherChanged {
+		if common.MemoryCacheEnabled {
+			channelSyncLock.Lock()
+			if cached, ok := channelsIDM[channelID]; ok {
+				updated := *cached
+				updated.Key, updated.Keys = channel.Key, nil
+				updated.ChannelInfo = channel.ChannelInfo
+				updated.ChannelInfo.MultiKeyPollingIndex = cached.ChannelInfo.MultiKeyPollingIndex
+				updated.OtherInfo = channel.OtherInfo
+				updated.Keys = updated.GetKeys()
+				channelsIDM[channelID] = &updated
+			}
+			channelSyncLock.Unlock()
+		}
+	} else if keyChanged {
 		CacheUpdateChannelKey(channelID, channel.Key)
 	}
 	if statusChanged {
+		CacheUpdateChannelStatus(channelID, channel.Status)
 		if err := UpdateAbilityStatus(channelID, channel.Status == common.ChannelStatusEnabled); err != nil {
-			return nil, err
+			// The channel row commit already succeeded; return it so callers can
+			// still observe the persisted terminal state while handling the error.
+			return &channel, err
 		}
 	}
 	return &channel, nil
@@ -216,9 +250,9 @@ func CacheUpdateChannelKey(id int, key string) {
 }
 
 // channelRelayConfig returns the relay routes of a task plugin channel's
-// plugin, nil for any other channel. It reads the setting without GetSetting,
-// which clears the stored setting when it is invalid, so a pricing read never
-// writes the channel.
+// plugin that are on for the channel, nil for any other channel. It reads the
+// settings without GetSetting or GetOtherSettings, which clear a stored
+// setting when it is invalid, so a pricing read never writes the channel.
 func channelRelayConfig(ch *Channel) *dto.AdvancedCustomConfig {
 	var setting dto.ChannelSettings
 	if ch.Type != constant.ChannelTypeTaskPlugin || ch.Setting == nil || common.UnmarshalJsonStr(*ch.Setting, &setting) != nil {
@@ -228,7 +262,11 @@ func channelRelayConfig(ch *Channel) *dto.AdvancedCustomConfig {
 	if !ok {
 		return nil
 	}
-	return plugin.Meta.RelayConfig()
+	var otherSettings dto.ChannelOtherSettings
+	if ch.OtherSettings != "" {
+		_ = common.UnmarshalJsonStr(ch.OtherSettings, &otherSettings)
+	}
+	return plugin.Meta.ChannelRelayConfig(nil, otherSettings.PluginRoutes)
 }
 
 // UpdateScheduledChannelLocked persists a completed scheduled result. update
@@ -381,7 +419,7 @@ func SetScheduledChannelKeyStatus(channel *Channel, keyIndex, status int, reason
 		return false
 	}
 	if channel.ChannelInfo.IsMultiKey {
-		handlerMultiKeyUpdate(channel, keys[keyIndex], status, reason)
+		applyMultiKeyStatusAtIndex(channel, keys, keyIndex, status, reason)
 		if status == common.ChannelStatusEnabled {
 			delete(channel.ChannelInfo.MultiKeyDisabledReason, keyIndex)
 			delete(channel.ChannelInfo.MultiKeyDisabledTime, keyIndex)
